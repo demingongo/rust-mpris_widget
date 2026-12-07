@@ -1,21 +1,23 @@
 use crossbeam_channel::{bounded, select, tick, Receiver};
-use std::{env, error::Error, process::{Command, Output}, os::unix::net::{UnixStream, UnixListener}, thread::{self, JoinHandle}, io::{Write, Read}, fs};
+use std::{env, error::Error, os::unix::net::{UnixStream, UnixListener}, thread::{self, JoinHandle}, io::{Write, Read}, fs};
+use std::collections::HashMap;
 use tokio::time::Duration;
-
-const LIST_PLAYERS_CMD: &str = "list_players_metadata";
+use zbus::names::BusName;
+use zbus::{Connection, OwnedObjectPath, ObjectPath, Proxy};
+use zbus::zvariant::{OwnedVariant, Variant};
 
 const DEFAULT_OUTPUT_FILE: &str =
     "$HOME/.local/share/mpris-widget/output.txt";
 
 const SOCK_PATH: &str = "/tmp/mpris_widget.sock";
 
-
 pub struct InfoResponse {
     code: i32,
     display: String,
     player: String,
     state: String,
-    instance: String
+    instance: String,
+    pub metadata: Option<PlayerMetadata>,
     //artist: String,
     //title: String,
     //art_url: String,
@@ -25,25 +27,22 @@ pub struct InfoResponse {
 pub struct StreamMessage {
     action: String,
     player: String,
+    pub action_arg: Option<String>,
 }
 
 impl StreamMessage {
     pub fn build(message: String) -> Result<StreamMessage, &'static str> {
 
-        let split_message = message.split(" ");
+        let mut parts = message.trim_end_matches(&['\n', '\r', '\0'][..]).splitn(3, ' ');
 
-        let it: Vec<_> = split_message.collect();
+        let action = parts.next().unwrap_or("").to_string();
+        let player = parts.next().unwrap_or("").to_string();
+        let action_arg = parts
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        let action = match it.get(0) {
-            Some(v) => String::from(*v),
-            None => String::new()
-        };
-        let player = match it.get(1) {
-            Some(v) => String::from(*v),
-            None => String::new()
-        };
-
-        Ok(StreamMessage { action, player })
+        Ok(StreamMessage { action, player, action_arg })
     }
 
     fn is_empty(&self) -> bool {
@@ -52,9 +51,10 @@ impl StreamMessage {
 }
 
 pub struct Config {
-    action: String,
-    player: String,
-    no_server: bool,
+    pub action: String,
+    pub action_arg: Option<String>, // e.g., Some("10") for seek, Some("/org/mpris/...") for goto
+    pub player: String,
+    pub no_server: bool,
     from_output_file: bool,
     force_clean_start: bool,
 }
@@ -78,43 +78,75 @@ impl Config {
         }
 
         let mut extracted_args_iter = extracted_args.into_iter();
-        let options_iter = options.into_iter();
 
-        // play_pause, previous, next, select
-        let action = match extracted_args_iter.next() {
-            Some(v) => v,
-            None => String::new(), // arguments are optional so do not return Err
-        };
+        // 1st positional arg: action (play-pause, next, seek, position, goto, select, list...)
+        let action = extracted_args_iter.next().unwrap_or_default();
+
+        // Remaining positional args depend on whether the action expects a value
+        let takes_arg = matches!(action.as_str(), "seek" | "position" | "goto");
+
         // e.g.: spotify, musikcube, ...
-        let player = match extracted_args_iter.next() {
-            Some(v) => v,
-            None => String::new(), // arguments are optional so do not return Err
+        let (player, action_arg) = if takes_arg {
+            let second = extracted_args_iter.next();
+            let third = extracted_args_iter.next();
+
+            match (second, third) {
+                // e.g. `app seek vlc 10` -> player = "vlc", action_arg = Some("10")
+                (Some(p), Some(val)) => (p, Some(val)),
+                // e.g. `app seek 10` -> player = "", action_arg = Some("10")
+                (Some(val), None) => (String::new(), Some(val)),
+                // e.g. `app seek` -> missing required argument
+                (None, _) => return Err("This action requires an additional argument (e.g., offset or track ID)"),
+            }
+        } else {
+            // Standard actions: `app play-pause` or `app play-pause vlc`
+            let player = extracted_args_iter.next().unwrap_or_default();
+            (player, None)
         };
 
         let mut no_server = false;
         let mut from_output_file = false;
         let mut force_clean_start = false;
 
-        for arg in options_iter {
+        for arg in options {
             if arg.starts_with("--no-server") {
                 no_server = true;
             } else if arg.starts_with("--from-output-file") {
                 from_output_file = true;
-            }  else if arg == "--clean-start" {
+            } else if arg == "--clean-start" {
                 force_clean_start = true;
             }
         }
 
-        Ok(Config { action, player, no_server, from_output_file, force_clean_start })
+        Ok(Config {
+            action,
+            action_arg,
+            player,
+            no_server,
+            from_output_file,
+            force_clean_start,
+        })
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
 enum State {
     Playing,
     Paused,
     Stopped,
 }
 
+#[derive(Debug, Clone)]
+pub struct QueueItem {
+    pub id: String,
+    pub artist: String,
+    pub title: String,
+    pub album: String,
+    pub art_url: String,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct PlayerMetadata {
     state: State,
     artist: String,
@@ -123,6 +155,9 @@ pub struct PlayerMetadata {
     album: String,
     player: String,
     instance: String,
+    position: u64,
+    length: u64,
+    queue: Vec<QueueItem>,
 
     separator: String,
     state_paused: String,
@@ -131,15 +166,23 @@ pub struct PlayerMetadata {
 }
 
 impl PlayerMetadata {
-    fn create(player: &str, instance: &str, state: &str, artist: &str, title: &str, album: &str, art_url: &str) -> Self {
-        let player_state: State;
-        if state == "Playing" {
-            player_state = State::Playing;
-        } else if state == "Paused" {
-            player_state = State::Paused;
-        } else {
-            player_state = State::Stopped;
-        }
+    fn create(
+        player: &str, 
+        instance: &str, 
+        state: &str, 
+        artist: &str, 
+        title: &str, 
+        album: &str, 
+        art_url: &str, 
+        position: u64, 
+        length: u64,
+        queue: Vec<QueueItem>,
+    ) -> Self {
+        let player_state = match state {
+            "Playing" => State::Playing,
+            "Paused" => State::Paused,
+            _ => State::Stopped,
+        };
         Self {
             state: player_state,
             artist: String::from(artist),
@@ -148,47 +191,15 @@ impl PlayerMetadata {
             album:      String::from(album),
             player: String::from(player),
             instance: String::from(instance),
+            position,
+            length,
+            queue,
 
             separator: String::from(" - "),
             state_paused: String::from(" "),
             state_playing: String::from(""),
             state_stopped: String::from(" "),
         }
-    }
-
-    fn create_from_vec(metadata: &Vec<&str>) -> Result<Self, Box<dyn Error>> {
-        let result = Self::create(
-            match metadata.get(6) {
-                Some(value) => value.trim(),
-                _ => return Err("Could not extract player's name".into()),
-            },
-            match metadata.get(7) {
-                Some(value) => value.trim(),
-                _ => return Err("Could not extract instance's name".into()),
-            },
-            match metadata.get(0) {
-                Some(value) => value.trim(),
-                _ => return Err("Could not extract player's state".into()),
-            },
-            match metadata.get(1) {
-                Some(value) => value.trim(),
-                _ => return Err("Could not extract artist".into()),
-            },
-            match metadata.get(2) {
-                Some(value) => value.trim(),
-                _ => return Err("Could not extract title".into()),
-            },
-            match metadata.get(4) {
-                Some(value) => value.trim(),
-                _ => return Err("Could not extract title".into()),
-            },
-            match metadata.get(3) {
-                Some(value) => value.trim(),
-                _ => return Err("Could not extract title".into()),
-            }
-        );
-
-        Ok(result)
     }
 
     fn get_state_str(&self) -> &str {
@@ -228,6 +239,53 @@ impl PlayerMetadata {
 
         result
     }
+
+    pub fn to_json_string(&self) -> String {
+        let text = self.get_display();
+        let state_str = self.get_state_str();
+        let state_lower = state_str.to_lowercase();
+        let escaped_text = escape(&text);
+        let tooltip = format!("({}) {}", self.player, escape_ampersand(&escaped_text));
+
+        let mut json = String::new();
+        json.push_str("{");
+        json.push_str(&format!("\"text\": \"{}\", ", escaped_text));
+        json.push_str(&format!(
+            "\"class\": [\"custom-{}\", \"{}\"], ",
+            self.player, state_lower
+        ));
+        json.push_str(&format!("\"alt\": \"{}\", ", self.player));
+        json.push_str(&format!("\"tooltip\": \"{}\", ", tooltip));
+        json.push_str(&format!("\"instance\": \"{}\", ", escape(&self.instance)));
+        json.push_str(&format!("\"state\": \"{}\", ", state_str));
+        json.push_str(&format!("\"artist\": \"{}\", ", escape(&self.artist)));
+        json.push_str(&format!("\"title\": \"{}\", ", escape(&self.title)));
+        json.push_str(&format!("\"album\": \"{}\", ", escape(&self.album)));
+        json.push_str(&format!("\"art_url\": \"{}\", ", escape(&self.art_url)));
+        json.push_str(&format!("\"position\": {}, ", self.position));
+        json.push_str(&format!("\"length\": {}, ", self.length));
+
+        // queue
+        json.push_str("\"queue\": [");
+        for (i, item) in self.queue.iter().enumerate() {
+            if i > 0 {
+                json.push_str(", ");
+            }
+            json.push_str(&format!(
+                "{{\"id\": \"{}\", \"artist\": \"{}\", \"title\": \"{}\", \"album\": \"{}\", \"art_url\": \"{}\", \"current\": {}}}",
+                escape(&item.id),
+                escape(&item.artist),
+                escape(&item.title),
+                escape(&item.album),
+                escape(&item.art_url),
+                if item.current { "true" } else { "false" }
+            ));
+        }
+        json.push_str("]");
+        json.push_str("}");
+
+        json
+    }
 }
 
 pub fn escape(v: &String) -> String {
@@ -236,14 +294,6 @@ pub fn escape(v: &String) -> String {
 
 pub fn escape_ampersand(v: &String) -> String {
     v.replace(r#"&"#, r#"&amp;"#)
-}
-
-pub fn get_playerctl_cmd() -> String {
-    env::var("PLAYERCTL_PATH").unwrap_or_else(|_| String::from("playerctl"))
-}
-
-pub fn get_players_metadata_cmd() -> String {
-    env::var("PLAYERS_METADATA_PATH").unwrap_or_else(|_| String::from(LIST_PLAYERS_CMD))
 }
 
 pub fn get_output_file_path() -> String {
@@ -262,71 +312,183 @@ fn ctrl_channel() -> Result<Receiver<()>, ctrlc::Error> {
     Ok(receiver)
 }
 
-fn exec_get_players_metadata_cmd() -> Result<Output, Box<dyn Error>> {
-    let cmd_path = get_players_metadata_cmd();
-    let output = Command::new("sh").arg("-c").arg(cmd_path).output()?;
-
-    Ok(output)
-}
-
 async fn fetch_list() -> Result<Vec<PlayerMetadata>, Box<dyn Error>> {
+    let connection = Connection::session().await?;
+    let dbus_proxy = zbus::fdo::DBusProxy::new(&connection).await?;
+    let names = dbus_proxy.list_names().await?;
 
-    let output = exec_get_players_metadata_cmd()?;
+    let prefix = "org.mpris.MediaPlayer2.";
+    let mut players = Vec::new();
 
-    let output_string = String::from_utf8(output.stdout).unwrap();
-
-    let players_list: Vec<&str> = output_string.split("\n").collect();
-
-    let mut players: Vec<PlayerMetadata> = vec![];
-
-    for data in players_list {
-        if data.len() < 1 {
-            break;
+    for name in names {
+        let full_name = name.as_str();
+        if !full_name.starts_with(prefix) {
+            continue;
         }
 
-        let metadata: Vec<&str> = data.split(" ;").collect();
+        // "org.mpris.MediaPlayer2.firefox.instance3303" -> "firefox.instance3303"
+        let instance = full_name.trim_start_matches(prefix);
 
-        let formatted_data = PlayerMetadata::create_from_vec(&metadata)?;
+        // "firefox.instance3303" -> "firefox"
+        let player = instance.split('.').next().unwrap_or(instance);
 
-        players.push(formatted_data);
+        let proxy = match Proxy::new(
+            &connection,
+            name.clone(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+
+        let status: String = proxy
+            .get_property("PlaybackStatus")
+            .await
+            .unwrap_or_else(|_| "Stopped".to_string());
+
+        let metadata: HashMap<String, OwnedVariant> = proxy
+            .get_property("Metadata")
+            .await
+            .unwrap_or_default();
+
+        let title = extract_string(&metadata, "xesam:title");
+        let album = extract_string(&metadata, "xesam:album");
+        let art_url = extract_string(&metadata, "mpris:artUrl");
+        let artist = extract_artist(&metadata);
+        let length = extract_length(&metadata);
+
+        // Position is a property on org.mpris.MediaPlayer2.Player (in microseconds)
+        let position_us: i64 = proxy.get_property("Position").await.unwrap_or(0);
+        let position = (position_us.max(0) as u64) / 1_000_000;
+
+        let current_track_id = extract_track_id(&metadata);
+        let queue = fetch_queue(&connection, full_name, &current_track_id).await;
+
+        // Uses your exact existing constructor
+        players.push(PlayerMetadata::create(
+            player,
+            instance,
+            status.trim(),
+            artist.trim(),
+            title.trim(),
+            album.trim(),
+            art_url.trim(),
+            position,
+            length,
+            queue,
+        ));
     }
 
     Ok(players)
 }
 
-async fn fetch_data(selected_player: &String) -> Result<(Option<i32>, Option<PlayerMetadata>, String), Box<dyn Error>> {
+async fn fetch_queue(
+    connection: &Connection,
+    bus_name: &str,
+    current_track_id: &str,
+) -> Vec<QueueItem> {
+    let Ok(tracklist_proxy) = Proxy::new(
+        connection,
+        bus_name,
+        "/org/mpris/MediaPlayer2",
+        "org.mpris.MediaPlayer2.TrackList",
+    )
+    .await
+    else {
+        return Vec::new();
+    };
 
-    let output = exec_get_players_metadata_cmd()?;
+    let Ok(track_ids) = tracklist_proxy
+        .get_property::<Vec<OwnedObjectPath>>("Tracks")
+        .await
+    else {
+        return Vec::new();
+    };
 
-    let output_string = String::from_utf8(output.stdout).unwrap();
-
-    let players_list: Vec<&str> = output_string.split("\n").collect();
-
-    let mut first_display = String::new();
-    let mut first_player: Option<PlayerMetadata> = None;
-
-    for data in players_list {
-        if data.len() < 1 {
-            break;
-        }
-
-        let metadata: Vec<&str> = data.split(";").collect();
-
-        let formatted_data = PlayerMetadata::create_from_vec(&metadata)?;
-
-        let is_selected_player = formatted_data.instance.eq(selected_player);
-        let is_selected_instance = formatted_data.instance.eq(selected_player);
-
-        if is_selected_player || is_selected_instance || first_player.is_none() {
-            first_display = formatted_data.get_display();
-            first_player = Some(formatted_data);
-            if is_selected_player {
-                break;
-            }
-        }
+    if track_ids.is_empty() {
+        return Vec::new();
     }
 
-    Ok((output.status.code(), first_player, first_display))
+    let Ok(tracks_metadata) = tracklist_proxy
+        .call::<_, _, Vec<HashMap<String, OwnedVariant>>>("GetTracksMetadata", &(track_ids,))
+        .await
+    else {
+        return Vec::new();
+    };
+
+    tracks_metadata
+        .into_iter()
+        .map(|track_meta| {
+            let id = extract_track_id(&track_meta);
+            let current = !current_track_id.is_empty() && id == current_track_id;
+
+            QueueItem {
+                id,
+                artist: extract_artist(&track_meta).trim().to_string(),
+                title: extract_string(&track_meta, "xesam:title").trim().to_string(),
+                album: extract_string(&track_meta, "xesam:album").trim().to_string(),
+                art_url: extract_string(&track_meta, "mpris:artUrl").trim().to_string(),
+                current,
+            }
+        })
+        .collect()
+}
+
+
+fn extract_string(metadata: &HashMap<String, OwnedVariant>, key: &str) -> String {
+    metadata
+        .get(key)
+        .and_then(|val| <&str>::try_from(val).ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn extract_artist(metadata: &HashMap<String, OwnedVariant>) -> String {
+    let Some(val) = metadata.get("xesam:artist") else {
+        return String::new();
+    };
+
+    if let Ok(artists) = Vec::<String>::try_from(val.clone()) {
+        return artists.join(", ");
+    }
+
+    if let Some(Variant::Str(s)) = Some(&**val) {
+        return s.to_string();
+    }
+
+    String::new()
+}
+
+fn extract_length(metadata: &HashMap<String, OwnedVariant>) -> u64 {
+    let Some(val) = metadata.get("mpris:length") else {
+        return 0;
+    };
+
+    let microseconds = match &**val {
+        Variant::I64(v) => (*v).max(0) as u64,
+        Variant::U64(v) => *v,
+        Variant::I32(v) => (*v).max(0) as u64,
+        Variant::U32(v) => *v as u64,
+        Variant::F64(v) => (*v).max(0.0) as u64,
+        _ => 0,
+    };
+
+    microseconds / 1_000_000
+}
+
+fn extract_track_id(metadata: &HashMap<String, OwnedVariant>) -> String {
+    let Some(val) = metadata.get("mpris:trackid") else {
+        return String::new();
+    };
+
+    match &**val {
+        Variant::ObjectPath(path) => path.to_string(),
+        Variant::Str(s) => s.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn send_message_to_server(message: &[u8]) -> Result<(), Box<dyn Error>> {
@@ -335,120 +497,189 @@ fn send_message_to_server(message: &[u8]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Executes the action
+/// Executes an MPRIS media player action via D-Bus
 /// 
 /// # Arguments
 /// 
 /// * `action_name` - Command for playerctl (e.g.: play-pause, previous, next, ...)
 /// * `player` - Name of the player (e.g.: firefox) or instance (e.g.: firefox.instance3303).
 /// * `from_output_file` - If true and 'player' argument is empty, look for the player in a file.
-pub fn exec_action(action_name: &String, player: &String, from_output_file: bool) -> Result<(), Box<dyn Error>> {
-    let cmd_path = get_playerctl_cmd();
-    let mut binding = Command::new(cmd_path);
-    let mut command = binding.arg(action_name);
-
-    if !player.is_empty() {
-        // get name of the player from argument
-        command = command.arg("--player").arg(player);
-    } else if from_output_file {
-        // get name of the current player from output file
+pub async fn exec_action(
+    action_name: &str,
+    action_arg: Option<&str>,
+    player: &str,
+    from_output_file: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut target_player = player.to_string();
+    if target_player.is_empty() && from_output_file {
         let output_file = get_output_file_path();
         if !output_file.is_empty() {
-            let output_file_content = match read_first_line(&output_file) {
-                Ok(v) => v,
-                Err(_) => String::new()
-            };
-            if !output_file_content.is_empty() {
-                command = command.arg("--player").arg(output_file_content);
+            if let Ok(content) = read_first_line(&output_file) {
+                target_player = content.trim().to_string();
             }
         }
     }
 
-    let output = command.output()?;
+    let connection = Connection::session().await?;
+    let bus_name = resolve_mpris_bus_name(&connection, &target_player).await?;
 
-    // error if exit code is not 0
-    if Some(0) != output.status.code() {
-        // must return Err("")? (try! like) or Err("".into()) (less confusing)
-        return Err(String::from_utf8(output.stderr).unwrap().into());
+    match action_name {
+        "play" | "pause" | "play-pause" | "stop" | "next" | "previous" => {
+            let method_name = match action_name {
+                "play" => "Play",
+                "pause" => "Pause",
+                "play-pause" => "PlayPause",
+                "stop" => "Stop",
+                "next" => "Next",
+                "previous" => "Previous",
+                _ => unreachable!(),
+            };
+
+            let proxy = Proxy::new(
+                &connection,
+                bus_name,
+                "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.Player",
+            )
+            .await?;
+
+            proxy.call_method(method_name, &()).await?;
+        }
+
+        "seek" => {
+            let raw_offset = action_arg
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Action 'seek' requires an offset in seconds (e.g., 10 or -5)")?;
+
+            let seconds: f64 = raw_offset
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid seek offset: '{}'", raw_offset))?;
+
+            let offset_us = (seconds * 1_000_000.0) as i64;
+
+            let proxy = Proxy::new(
+                &connection,
+                bus_name,
+                "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.Player",
+            )
+            .await?;
+
+            proxy.call_method("Seek", &(offset_us,)).await?;
+        }
+
+        "position" => {
+            let raw_pos = action_arg
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Action 'position' requires a timestamp in seconds (e.g., 45)")?;
+
+            let seconds: f64 = raw_pos
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid position timestamp: '{}'", raw_pos))?;
+
+            let position_us = (seconds.max(0.0) * 1_000_000.0) as i64;
+
+            let proxy = Proxy::new(
+                &connection,
+                bus_name,
+                "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.Player",
+            )
+            .await?;
+
+            // MPRIS SetPosition requires the current track's ObjectPath as its first argument
+            let metadata: HashMap<String, OwnedVariant> = proxy.get_property("Metadata").await?;
+            let track_id_str = extract_track_id(&metadata);
+            if track_id_str.is_empty() {
+                return Err("Cannot set position: player did not report mpris:trackid".into());
+            }
+
+            let track_path = ObjectPath::try_from(track_id_str.as_str())?;
+            proxy
+                .call_method("SetPosition", &(track_path, position_us))
+                .await?;
+        }
+
+        "goto" => {
+            let raw_id = action_arg
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Action 'goto' requires a track ID (e.g., /org/mpris/MediaPlayer2/Track/1)")?;
+
+            let track_path = ObjectPath::try_from(raw_id.trim())
+                .map_err(|e| format!("Invalid track ObjectPath '{}': {}", raw_id, e))?;
+
+            let tracklist_proxy = Proxy::new(
+                &connection,
+                bus_name,
+                "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.TrackList",
+            )
+            .await?;
+
+            tracklist_proxy.call_method("GoTo", &(track_path,)).await?;
+        }
+
+        _ => return Err(format!("Unsupported MPRIS action: {}", action_name).into()),
     }
     Ok(())
 }
 
+/// Finds the active D-Bus name matching the requested player
+async fn resolve_mpris_bus_name(
+    connection: &Connection,
+    target: &str,
+) -> Result<BusName<'static>, Box<dyn Error>> {
+    let dbus_proxy = zbus::fdo::DBusProxy::new(connection).await?;
+    let names = dbus_proxy.list_names().await?;
+
+    let prefix = "org.mpris.MediaPlayer2.";
+    let mpris_players: Vec<_> = names
+        .into_iter()
+        .filter(|name| name.as_str().starts_with(prefix))
+        .collect();
+
+    if mpris_players.is_empty() {
+        return Err("No active MPRIS players found".into());
+    }
+
+    if target.is_empty() {
+        return Ok(mpris_players.into_iter().next().unwrap().into());
+    }
+
+    let exact_name = format!("{}{}", prefix, target);
+    if let Some(found) = mpris_players.iter().find(|n| n.as_str() == exact_name) {
+        return Ok(found.clone().into());
+    }
+
+    let instance_prefix = format!("{}{}.", prefix, target);
+    if let Some(found) = mpris_players
+        .iter()
+        .find(|n| n.as_str().starts_with(&instance_prefix))
+    {
+        return Ok(found.clone().into());
+    }
+
+    Err(format!("Player '{}' not found on D-Bus", target).into())
+}
+
 async fn exec_list_action() -> Result<(), Box<dyn Error>> {
     let data_list = fetch_list().await?;
-    let mut output = String::from("[");
-
-    for data in data_list.iter() {
-
-        let text = data.get_display();
-        let player_name = &data.player;
-
-        output.push_str("{");
-        // text
-        output.push_str("\"text\": ");
-        output.push_str((String::new() + "\"" + escape(&text).as_str() + "\"").as_str());
-        output.push_str(",");
-        // class
-        output.push_str(" \"class\": ");
-        output.push_str((String::new() + "\"custom-" + player_name.as_str() + "\"").as_str());
-        output.push_str(",");
-        // alt
-        output.push_str(" \"alt\": ");
-        output.push_str((String::new() + "\"" + player_name.as_str() + "\"").as_str());
-        output.push_str(",");
-
-        // instance
-        output.push_str(" \"instance\": ");
-        output.push_str((String::new() + "\"" + escape(&data.instance).as_str() + "\"").as_str());
-        output.push_str(",");
-
-        // state
-        output.push_str(" \"state\": ");
-        output.push_str((String::new() + "\"" + data.get_state_str() + "\"").as_str());
-        output.push_str(",");
-
-        // artist
-        output.push_str(" \"artist\": ");
-        output.push_str((String::new() + "\"" + escape(&data.artist).as_str() + "\"").as_str());
-        output.push_str(",");
-
-        // title
-        output.push_str(" \"title\": ");
-        output.push_str((String::new() + "\"" + escape(&data.title).as_str() + "\"").as_str());
-        output.push_str(",");
-
-        // album
-        output.push_str(" \"album\": ");
-        output.push_str((String::new() + "\"" + escape(&data.album).as_str() + "\"").as_str());
-        output.push_str(",");
-
-        // art_url
-        output.push_str(" \"art_url\": ");
-        output.push_str((String::new() + "\"" + escape(&data.art_url).as_str() + "\"").as_str());
-        //output.push_str(",");
-
-        //// tooltip
-        //output.push_str(" \"tooltip\": ");
-        //output.push_str((String::new() + "\"" + text.as_str() + "\"").as_str());
-
-        output.push_str("},");
-    }
-
-    // remove the last comma
-    if data_list.len() > 0 {
-        output.pop();
-    }
-
-    output.push_str("]");
-
-    println!("{}", output);
-
+    let items: Vec<String> = data_list.iter().map(|d| d.to_json_string()).collect();
+    println!("[{}]", items.join(","));
     Ok(())
 }
 
 /// Sends a command to the server or executes the action as a fallback.
 /// If action_name == "list", it returns a list of metadata.
-pub async fn send_action(action_name: &String, player: &String, no_server: bool, from_output_file: bool) -> Result<(), Box<dyn Error>> {
+pub async fn send_action(
+    action_name: &String,
+    action_arg: Option<&str>, 
+    player: &String, 
+    no_server: bool, 
+    from_output_file: bool
+) -> Result<(), Box<dyn Error>> {
     if action_name.eq("select") {
         if player.is_empty() {
             return Err("'select' command needs another argument (name of the player)".into());
@@ -461,17 +692,20 @@ pub async fn send_action(action_name: &String, player: &String, no_server: bool,
     } else {
         // try to send message to server
         if no_server {
-            exec_action(action_name, player, from_output_file)?;
+            exec_action(action_name, action_arg, player, from_output_file).await?;
         } else {
-            let message: Vec<u8> = [action_name.as_bytes(), b" ", player.as_bytes()].concat();
-            let result = send_message_to_server(message.as_slice());
+            // Format message for your server: "<action> <player>" or "<action> <player> <arg>"
+            let message = match action_arg {
+                Some(arg) => format!("{} {} {}", action_name, player, arg),
+                None => format!("{} {}", action_name, player),
+            };
+            let result = send_message_to_server(message.as_bytes());
 
-            // fallback, execute the action
+            // fallback, execute directly the action
             if let Err(_) = result {
-                exec_action(action_name, player, from_output_file)?;
+                exec_action(action_name, action_arg, player, from_output_file).await?;
             }
         }
-        
     }
 
     Ok(())
@@ -578,60 +812,61 @@ fn start_server(tx: std::sync::mpsc::Sender<StreamMessage>, no_server: bool, for
     })
 }
 
-async fn fetch_info(current_player: &String) -> Result<InfoResponse, Box<dyn Error>> {
-    let mut new_player = String::new();
-    let mut new_state = String::new();
-    let mut new_instance = String::new();
-    //let mut art_url = String::new();
-    //let mut artist = String::new();
-    //let mut album = String::new();
-    //let mut title = String::new();
-    
-    // fetch data
-    let (code, metadata, text) = fetch_data(current_player).await?;
+pub async fn fetch_info(selected_player: &str) -> Result<InfoResponse, Box<dyn Error>> {
+    let players = fetch_list().await?;
 
-    // something happened while trying to fetch data
-    if let Some(v) = code {
-        if v != 0 {
-            return Ok(InfoResponse { code: v, player: new_player, display: text, state: new_state, instance: new_instance
-                //art_url, album, artist, title 
-            });
-        }
-    }
+    // Find the player matching `selected_player` (by instance or player name),
+    // or fall back to the first available player.
+    let chosen = players
+        .iter()
+        .find(|p| p.instance == selected_player || p.player == selected_player)
+        .or_else(|| players.first());
 
-    // player to display/control
-    if let Some(value) = metadata {
-        new_state = String::from(value.get_state_str());
-        new_player = value.player;
-        new_instance = value.instance;
-        //art_url = value.art_url;
-        //album = value.album;
-        //artist = value.artist;
-        //title = value.title;
+    match chosen {
+        Some(value) => Ok(InfoResponse {
+            code: 0,
+            display: value.get_display(),
+            player: value.player.clone(),
+            state: value.get_state_str().to_string(),
+            instance: value.instance.clone(),
+            metadata: Some(value.clone()),
+        }),
+        None => Ok(InfoResponse {
+            code: 0,
+            display: String::new(),
+            player: String::new(),
+            state: String::new(),
+            instance: String::new(),
+            metadata: None,
+        }),
     }
-    
-    Ok(InfoResponse { code: 0, player: new_player, display: text, state: new_state, instance: new_instance
-        //art_url, album, artist, title 
-    })
 }
 
 ///
-/// Prints json element or empty string if first argument is empty
-fn print_one_json_element(text: &String, player: &String, state: &String, instance: &String) {
-    if text.is_empty() {
-        println!("{}", text);
-    } else {
-        println!(
-            "{{\"text\": \"{}\", \"class\": [\"custom-{}\", \"{}\"], \"alt\": \"{}\", \"tooltip\": \"({}) {}\", \"state\": \"{}\", \"instance\": \"{}\"}}",
-            escape(&text), player, state.to_lowercase(), player, player, escape_ampersand(&escape(&text)), state.to_lowercase(), instance
-        );
+/// Prints json element or empty string if metadata is empty
+fn print_one_json_element(info: &InfoResponse) {
+    match &info.metadata {
+        Some(meta) if !info.display.is_empty() => {
+            println!("{}", meta.to_json_string());
+        }
+        _ => {
+            println!("");
+        }
     }
 }
 
 pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if !config.action.is_empty() {
         // do action
-        send_action(&config.action, &config.player, config.no_server, config.from_output_file).await?;
+        // send_action(&config.action, &config.player, config.no_server, config.from_output_file).await?;
+        send_action(
+            &config.action,
+            config.action_arg.as_deref(),
+            &config.player,
+            config.no_server,
+            config.from_output_file,
+        )
+        .await?;
     } else {
         let ctrl_c_events = ctrl_channel()?;
         let refresh_ticks = tick(Duration::from_secs(1));
@@ -659,7 +894,18 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                                 current_instance = message.player;
                                 received_message = true;
                             } else {
-                                let result = exec_action(&message.action, &current_instance, false);
+                                let target = if !message.player.is_empty() {
+                                    &message.player
+                                } else {
+                                    &current_instance
+                                };
+                                let result = exec_action(
+                                    &message.action,
+                                    message.action_arg.as_deref(),
+                                    target,
+                                    false,
+                                )
+                                .await;
                                 if let Err(err) = result {
                                     eprintln!("Error (exec_action): {err:?}");
                                 } else {
@@ -680,19 +926,19 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
                         // text to display
                         if !current_display.eq(&info.display) {
-                            current_display = info.display;
+                            current_display = info.display.clone();
                         }
 
                         if !current_player.eq(&info.player) {
-                            current_player = info.player;
+                            current_player = info.player.clone();
                         }
 
                         if !current_instance.eq(&info.instance) {
-                            current_instance = info.instance;
+                            current_instance = info.instance.clone();
                         }
 
                         // print
-                        print_one_json_element(&current_display, &current_player, &info.state, &current_instance);
+                        print_one_json_element(&info);
 
                         if config.from_output_file {
                             let output_file = get_output_file_path();
@@ -717,25 +963,25 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
                     // text to display
                     if !current_display.eq(&info.display) {
-                        current_display = info.display;
+                        current_display = info.display.clone();
                         it_should_print = true;
                     }
 
                     if !current_player.eq(&info.player) {
-                        current_player = info.player;
+                        current_player = info.player.clone();
                         it_should_print = true;
                         it_should_update_output_file = true;
                     }
 
                     if !current_instance.eq(&info.instance) {
-                        current_instance = info.instance;
+                        current_instance = info.instance.clone();
                         it_should_print = true;
                         it_should_update_output_file = true;
                     }
 
                     // print
                     if it_should_print {
-                        print_one_json_element(&current_display, &current_player, &info.state, &current_instance);
+                        print_one_json_element(&info);
                     }
 
                     if it_should_update_output_file && config.from_output_file {
