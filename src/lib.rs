@@ -858,7 +858,6 @@ fn print_one_json_element(info: &InfoResponse) {
 pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     if !config.action.is_empty() {
         // do action
-        // send_action(&config.action, &config.player, config.no_server, config.from_output_file).await?;
         send_action(
             &config.action,
             config.action_arg.as_deref(),

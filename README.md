@@ -1,1 +1,115 @@
 # rust-mpris_widget
+
+# mpris-widget
+
+A lightweight MPRIS D-Bus controller and JSON metadata streamer for status bars and desktop widgets (such as Waybar or Eww).
+
+## Features
+- Native D-Bus communication via `zbus` (no external `playerctl` dependency required)
+- Background daemon mode that streams live JSON updates when playback state, track metadata, or the active player changes
+- Playback controls (`play`, `pause`, `play-pause`, `stop`, `next`, `previous`)
+- Relative seeking (`seek`), absolute timestamp jumping (`position`), and playlist/queue track selection (`goto`)
+
+## Usage
+
+### 1. Start the Metadata Listener (Daemon Mode)
+Run without an action to start listening and printing JSON objects to `stdout`:
+
+```bash
+mpris-widget
+```
+
+Optional flags:
+- `--from-output-file`: Persist and restore the active player name across restarts
+- `--clean-start`: Force a clean restart of the background socket listener
+
+### 2. Control Playback
+Send commands to the running daemon (automatically falls back to direct D-Bus calls if the daemon is not running):
+
+```bash
+# Basic playback controls (targets the active player, or specify one)
+mpris-widget play-pause
+mpris-widget play-pause vlc
+mpris-widget next
+mpris-widget previous
+mpris-widget stop
+
+# Switch the active player tracked by the daemon
+mpris-widget select firefox
+
+# Seek forward or backward (in seconds)
+mpris-widget seek 10
+mpris-widget seek -5
+mpris-widget seek vlc 15
+
+# Jump to an exact timestamp (in seconds)
+mpris-widget position 45
+
+# Jump to a specific track ID from the player's queue (for players supporting MPRIS TrackList, e.g., VLC, Strawberry)
+mpris-widget goto /org/mpris/MediaPlayer2/Track/2
+mpris-widget goto vlc /org/mpris/MediaPlayer2/Track/2
+```
+
+Add `--no-server` to bypass the background daemon and send the D-Bus command directly:
+
+```bash
+mpris-widget play-pause vlc --no-server
+```
+
+### 3. List All Active Players
+Output a JSON array containing metadata, playback position, length, and queue items for all active MPRIS players:
+
+```bash
+mpris-widget list
+```
+
+#### Example Output
+```json
+[
+  {
+    "text": " lemonmusicstudio - Youth Party",
+    "class": ["custom-vlc", "paused"],
+    "alt": "vlc",
+    "tooltip": "(vlc)  lemonmusicstudio - Youth Party",
+    "instance": "vlc",
+    "state": "Paused",
+    "artist": "lemonmusicstudio",
+    "title": "Youth Party",
+    "album": "Punk Music Music | No Copyright Song",
+    "art_url": "file:///path/to/art.jpg",
+    "position": 45,
+    "length": 243,
+    "queue": [
+      {
+        "id": "/org/mpris/MediaPlayer2/Track/1",
+        "artist": "M83",
+        "title": "Midnight City",
+        "album": "Hurry Up, We’re Dreaming",
+        "art_url": "",
+        "current": false
+      },
+      {
+        "id": "/org/mpris/MediaPlayer2/Track/2",
+        "artist": "lemonmusicstudio",
+        "title": "Youth Party",
+        "album": "Punk Music Music | No Copyright Song",
+        "art_url": "file:///path/to/art.jpg",
+        "current": true
+      }
+    ]
+  }
+]
+```
+
+## Waybar Example
+
+```json
+"custom/media": {
+    "exec": "mpris-widget --from-output-file",
+    "return-type": "json",
+    "on-click": "mpris-widget play-pause",
+    "on-scroll-up": "mpris-widget seek 5",
+    "on-scroll-down": "mpris-widget seek -5"
+}
+```
+
