@@ -6,10 +6,10 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-crossbeam-channel = "0.5.15"
-ctrlc = "3.5.1"
 envmnt = "0.10.4"
-signal-hook = "0.3.18"
+futures-core = "0.3.34"
 tokio = { version = "1", features = ["full"] }
-tokio-test = "0.4.4"
 zbus = "6.6.0"
+
+[dev-dependencies]
+tokio-test = "0.4.4"

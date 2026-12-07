@@ -1,13 +1,22 @@
-use crossbeam_channel::{bounded, select, tick, Receiver};
-use std::{env, error::Error, os::unix::net::{UnixStream, UnixListener}, thread::{self, JoinHandle}, io::{Write, Read}, fs};
+use futures_core::Stream;
 use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::{
+    env,
+    error::Error,
+    fs,
+    io::{Read, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    thread::{self, JoinHandle},
+};
+use tokio::sync::mpsc;
 use tokio::time::Duration;
 use zbus::names::BusName;
-use zbus::{Connection, OwnedObjectPath, ObjectPath, Proxy};
 use zbus::zvariant::{OwnedVariant, Variant};
+use zbus::{Connection, MatchRule, MessageStream, ObjectPath, OwnedObjectPath, Proxy};
 
-const DEFAULT_OUTPUT_FILE: &str =
-    "$HOME/.local/share/mpris-widget/output.txt";
+const DEFAULT_OUTPUT_FILE: &str = "$HOME/.local/share/mpris-widget/output.txt";
 
 const SOCK_PATH: &str = "/tmp/mpris_widget.sock";
 
@@ -16,7 +25,7 @@ pub struct InfoResponse {
     display: String,
     player: String,
     instance: String,
-    pub metadata: Option<PlayerMetadata>
+    pub metadata: Option<PlayerMetadata>,
 }
 
 pub struct StreamMessage {
@@ -27,8 +36,9 @@ pub struct StreamMessage {
 
 impl StreamMessage {
     pub fn build(message: String) -> Result<StreamMessage, &'static str> {
-
-        let mut parts = message.trim_end_matches(&['\n', '\r', '\0'][..]).splitn(3, ' ');
+        let mut parts = message
+            .trim_end_matches(&['\n', '\r', '\0'][..])
+            .splitn(3, ' ');
 
         let action = parts.next().unwrap_or("").to_string();
         let player = parts.next().unwrap_or("").to_string();
@@ -37,7 +47,11 @@ impl StreamMessage {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        Ok(StreamMessage { action, player, action_arg })
+        Ok(StreamMessage {
+            action,
+            player,
+            action_arg,
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -81,23 +95,26 @@ impl Config {
         let takes_arg = matches!(action.as_str(), "seek" | "position" | "goto");
 
         // e.g.: spotify, musikcube, ...
-        let (player, action_arg) = if takes_arg {
-            let second = extracted_args_iter.next();
-            let third = extracted_args_iter.next();
+        let (player, action_arg) =
+            if takes_arg {
+                let second = extracted_args_iter.next();
+                let third = extracted_args_iter.next();
 
-            match (second, third) {
-                // e.g. `app seek vlc 10` -> player = "vlc", action_arg = Some("10")
-                (Some(p), Some(val)) => (p, Some(val)),
-                // e.g. `app seek 10` -> player = "", action_arg = Some("10")
-                (Some(val), None) => (String::new(), Some(val)),
-                // e.g. `app seek` -> missing required argument
-                (None, _) => return Err("This action requires an additional argument (e.g., offset or track ID)"),
-            }
-        } else {
-            // Standard actions: `app play-pause` or `app play-pause vlc`
-            let player = extracted_args_iter.next().unwrap_or_default();
-            (player, None)
-        };
+                match (second, third) {
+                    // e.g. `app seek vlc 10` -> player = "vlc", action_arg = Some("10")
+                    (Some(p), Some(val)) => (p, Some(val)),
+                    // e.g. `app seek 10` -> player = "", action_arg = Some("10")
+                    (Some(val), None) => (String::new(), Some(val)),
+                    // e.g. `app seek` -> missing required argument
+                    (None, _) => return Err(
+                        "This action requires an additional argument (e.g., offset or track ID)",
+                    ),
+                }
+            } else {
+                // Standard actions: `app play-pause` or `app play-pause vlc`
+                let player = extracted_args_iter.next().unwrap_or_default();
+                (player, None)
+            };
 
         let mut no_server = false;
         let mut from_output_file = false;
@@ -162,14 +179,14 @@ pub struct PlayerMetadata {
 
 impl PlayerMetadata {
     fn create(
-        player: &str, 
-        instance: &str, 
-        state: &str, 
-        artist: &str, 
-        title: &str, 
-        album: &str, 
-        art_url: &str, 
-        position: u64, 
+        player: &str,
+        instance: &str,
+        state: &str,
+        artist: &str,
+        title: &str,
+        album: &str,
+        art_url: &str,
+        position: u64,
         length: u64,
         queue: Vec<QueueItem>,
     ) -> Self {
@@ -182,8 +199,8 @@ impl PlayerMetadata {
             state: player_state,
             artist: String::from(artist),
             title: String::from(title),
-            art_url:    String::from(art_url),
-            album:      String::from(album),
+            art_url: String::from(art_url),
+            album: String::from(album),
             player: String::from(player),
             instance: String::from(instance),
             position,
@@ -201,7 +218,7 @@ impl PlayerMetadata {
         match self.state {
             State::Paused => "Paused",
             State::Playing => "Playing",
-            State::Stopped => "Stopped"
+            State::Stopped => "Stopped",
         }
     }
 
@@ -298,13 +315,10 @@ pub fn get_output_file_path() -> String {
     env::var("MPRIS_WIDGET_OUTPUT_FILE").unwrap_or_else(|_| String::from(parsed_default))
 }
 
-fn ctrl_channel() -> Result<Receiver<()>, ctrlc::Error> {
-    let (sender, receiver) = bounded(100);
-    ctrlc::set_handler(move || {
-        let _ = sender.send(());
-    })?;
-
-    Ok(receiver)
+async fn next_signal(
+    stream: &mut zbus::MessageStream,
+) -> Option<Result<zbus::Message, zbus::Error>> {
+    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
 async fn fetch_list(
@@ -347,10 +361,8 @@ async fn fetch_list(
             .await
             .unwrap_or_else(|_| "Stopped".to_string());
 
-        let metadata: HashMap<String, OwnedVariant> = proxy
-            .get_property("Metadata")
-            .await
-            .unwrap_or_default();
+        let metadata: HashMap<String, OwnedVariant> =
+            proxy.get_property("Metadata").await.unwrap_or_default();
 
         let title = extract_string(&metadata, "xesam:title");
         let album = extract_string(&metadata, "xesam:album");
@@ -438,15 +450,20 @@ async fn fetch_queue(
             QueueItem {
                 id,
                 artist: extract_artist(&track_meta).trim().to_string(),
-                title: extract_string(&track_meta, "xesam:title").trim().to_string(),
-                album: extract_string(&track_meta, "xesam:album").trim().to_string(),
-                art_url: extract_string(&track_meta, "mpris:artUrl").trim().to_string(),
+                title: extract_string(&track_meta, "xesam:title")
+                    .trim()
+                    .to_string(),
+                album: extract_string(&track_meta, "xesam:album")
+                    .trim()
+                    .to_string(),
+                art_url: extract_string(&track_meta, "mpris:artUrl")
+                    .trim()
+                    .to_string(),
                 current,
             }
         })
         .collect()
 }
-
 
 fn extract_string(metadata: &HashMap<String, OwnedVariant>, key: &str) -> String {
     metadata
@@ -508,9 +525,9 @@ fn send_message_to_server(message: &[u8]) -> Result<(), Box<dyn Error>> {
 }
 
 /// Executes an MPRIS media player action via D-Bus
-/// 
+///
 /// # Arguments
-/// 
+///
 /// * `action_name` - Command for playerctl (e.g.: play-pause, previous, next, ...)
 /// * `player` - Name of the player (e.g.: firefox) or instance (e.g.: firefox.instance3303).
 /// * `from_output_file` - If true and 'player' argument is empty, look for the player in a file.
@@ -613,9 +630,9 @@ pub async fn exec_action(
         }
 
         "goto" => {
-            let raw_id = action_arg
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("Action 'goto' requires a track ID (e.g., /org/mpris/MediaPlayer2/Track/1)")?;
+            let raw_id = action_arg.filter(|s| !s.trim().is_empty()).ok_or(
+                "Action 'goto' requires a track ID (e.g., /org/mpris/MediaPlayer2/Track/1)",
+            )?;
 
             let track_path = ObjectPath::try_from(raw_id.trim())
                 .map_err(|e| format!("Invalid track ObjectPath '{}': {}", raw_id, e))?;
@@ -685,10 +702,10 @@ async fn exec_list_action(connection: &Connection) -> Result<(), Box<dyn Error>>
 /// If action_name == "list", it returns a list of metadata.
 pub async fn send_action(
     action_name: &String,
-    action_arg: Option<&str>, 
-    player: &String, 
-    no_server: bool, 
-    from_output_file: bool
+    action_arg: Option<&str>,
+    player: &String,
+    no_server: bool,
+    from_output_file: bool,
 ) -> Result<(), Box<dyn Error>> {
     if action_name.eq("select") {
         if player.is_empty() {
@@ -704,7 +721,14 @@ pub async fn send_action(
         let connection = Connection::session().await?;
         // try to send message to server
         if no_server {
-            exec_action(&connection, action_name, action_arg, player, from_output_file).await?;
+            exec_action(
+                &connection,
+                action_name,
+                action_arg,
+                player,
+                from_output_file,
+            )
+            .await?;
         } else {
             // Format message for your server: "<action> <player>" or "<action> <player> <arg>"
             let message = match action_arg {
@@ -715,7 +739,14 @@ pub async fn send_action(
 
             // fallback, execute directly the action
             if let Err(_) = result {
-                exec_action(&connection, action_name, action_arg, player, from_output_file).await?;
+                exec_action(
+                    &connection,
+                    action_name,
+                    action_arg,
+                    player,
+                    from_output_file,
+                )
+                .await?;
             }
         }
     }
@@ -730,12 +761,13 @@ fn parse_stream_message(mut stream: UnixStream) -> Option<StreamMessage> {
 
     match StreamMessage::build(response) {
         Ok(result) => Some(result),
-        _ => None
+        _ => None,
     }
 }
 
 fn get_first_line<R>(mut rdr: R) -> Result<String, Box<dyn Error>>
-    where R: std::io::BufRead,
+where
+    R: std::io::BufRead,
 {
     let mut first_line = String::new();
 
@@ -747,18 +779,15 @@ fn get_first_line<R>(mut rdr: R) -> Result<String, Box<dyn Error>>
 
 pub fn read_first_line(file_path: &String) -> Result<String, Box<dyn Error>> {
     let file = fs::File::open(file_path)?;
-    let buffer = std::io::BufReader::new(file)
-        .take(256); // limit number of bytes to be read before returning EOF
+    let buffer = std::io::BufReader::new(file).take(256); // limit number of bytes to be read before returning EOF
 
     let first_line = get_first_line(buffer)?;
 
-    Ok(
-        if let Some(v) = first_line.split("\n").next() {
-            String::from(v) // removed next line
-        } else {
-            String::new()
-        }
-    )
+    Ok(if let Some(v) = first_line.split("\n").next() {
+        String::from(v) // removed next line
+    } else {
+        String::new()
+    })
 }
 
 fn write_to_file(file_path: &String, content: &String) -> Result<(), Box<dyn Error>> {
@@ -766,7 +795,11 @@ fn write_to_file(file_path: &String, content: &String) -> Result<(), Box<dyn Err
     Ok(())
 }
 
-fn start_server(tx: std::sync::mpsc::Sender<StreamMessage>, no_server: bool, force_clean_start: bool) -> JoinHandle<()> {
+fn start_server(
+    tx: tokio::sync::mpsc::UnboundedSender<StreamMessage>,
+    no_server: bool,
+    force_clean_start: bool,
+) -> JoinHandle<()> {
     thread::spawn(move || {
         if no_server {
             // end thread here
@@ -788,9 +821,9 @@ fn start_server(tx: std::sync::mpsc::Sender<StreamMessage>, no_server: bool, for
             err => {
                 eprintln!("Got listener error: {err:?}");
                 None
-            },
+            }
         };
-    
+
         if let Some(sock) = listener {
             // listen to incoming streams (clients)
             for stream in sock.incoming() {
@@ -798,7 +831,7 @@ fn start_server(tx: std::sync::mpsc::Sender<StreamMessage>, no_server: bool, for
                 match stream {
                     Ok(stream) => {
                         let message = parse_stream_message(stream);
-                        
+
                         if let Some(stream_message) = message {
                             // do something
                             if stream_message.is_empty() {
@@ -819,7 +852,7 @@ fn start_server(tx: std::sync::mpsc::Sender<StreamMessage>, no_server: bool, for
                 }
             }
         }
-        
+
         std::fs::remove_file(SOCK_PATH).unwrap();
     })
 }
@@ -882,163 +915,169 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         )
         .await?;
     } else {
-        let ctrl_c_events = ctrl_channel()?;
-        let refresh_ticks = tick(Duration::from_secs(1));
-        let stream_listener_ticks = tick(Duration::from_millis(300));
-
         let mut current_display = String::new();
         let mut current_player: String = String::new();
         let mut current_instance: String = String::new();
         let mut current_queue: Vec<QueueItem> = Vec::new();
 
-        let (tx, rx): (std::sync::mpsc::Sender<StreamMessage>, std::sync::mpsc::Receiver<StreamMessage>) = std::sync::mpsc::channel();
-
+        // 1. Use tokio::sync::mpsc so `rx.recv().await` wakes immediately on sock
+        let (tx, mut rx) = mpsc::unbounded_channel::<StreamMessage>();
         let handle = start_server(tx, config.no_server, config.force_clean_start);
 
         let connection = Connection::session().await?;
         let mut no_tracklist_players: HashSet<String> = HashSet::new();
 
+        let props_rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.DBus.Properties")
+            .member("PropertiesChanged")
+            .path("/org/mpris/MediaPlayer2")
+            .build()?;
+
+        let tracklist_rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.mpris.MediaPlayer2.TrackList")
+            .path("/org/mpris/MediaPlayer2")
+            .build()?;
+
+        let name_owner_rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .build()?;
+
+        let mut props_stream = MessageStream::for_match_rule(props_rule, &connection, None).await?;
+        let mut tracklist_stream =
+            MessageStream::for_match_rule(tracklist_rule, &connection, None).await?;
+        let mut name_owner_stream =
+            MessageStream::for_match_rule(name_owner_rule, &connection, None).await?;
+        // 3. Initial fetch on startup so the widget displays immediately
+        let mut needs_refresh = true;
+        // in case no player is running at startup
+        let mut initialized = false;
+
+        // Optional slow fallback timer (15s) only for players like VLC that mutate Tracks without signals
+        let mut fallback_interval = tokio::time::interval(Duration::from_secs(15));
+        fallback_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
-            select! {
-                recv(stream_listener_ticks) -> _ => {
-                    let mut received_message = false;
-                    
-                    // check received stream messages
-                    match rx.try_recv() {
-                        Ok(message) => {
-                            if message.action.eq("select") {
-                                // changing player
-                                current_player = String::from(&message.player);
-                                current_instance = message.player;
-                                received_message = true;
-                            } else {
-                                let target = if !message.player.is_empty() {
-                                    &message.player
-                                } else {
-                                    &current_instance
-                                };
-                                let result = exec_action(
-                                    &connection,
-                                    &message.action,
-                                    message.action_arg.as_deref(),
-                                    target,
-                                    false,
-                                )
-                                .await;
-                                if let Err(err) = result {
-                                    eprintln!("Error (exec_action): {err:?}");
-                                } else {
-                                    received_message = true;
-                                }
-                            }
-                        }
-                        Err(_) => {}
-                    }
+            if needs_refresh {
+                let info =
+                    fetch_info(&connection, &current_instance, &mut no_tracklist_players).await?;
 
-                    if received_message {
+                if info.code != 0 {
+                    break;
+                }
 
-                        let info = fetch_info(&connection, &current_instance, &mut no_tracklist_players).await?;
+                let mut it_should_print = !initialized;
+                let mut it_should_update_output_file = !initialized;
 
-                        if info.code != 0 {
-                            break;
-                        }
+                if !current_display.eq(&info.display) {
+                    current_display = info.display.clone();
+                    it_should_print = true;
+                }
 
-                        // text to display
-                        if !current_display.eq(&info.display) {
-                            current_display = info.display.clone();
-                        }
+                if !current_player.eq(&info.player) {
+                    current_player = info.player.clone();
+                    it_should_print = true;
+                    it_should_update_output_file = true;
+                }
 
-                        if !current_player.eq(&info.player) {
-                            current_player = info.player.clone();
-                        }
+                if !current_instance.eq(&info.instance) {
+                    current_instance = info.instance.clone();
+                    it_should_print = true;
+                    it_should_update_output_file = true;
+                }
 
-                        if !current_instance.eq(&info.instance) {
-                            current_instance = info.instance.clone();
-                        }
+                let new_queue = info
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.queue.as_slice())
+                    .unwrap_or(&[]);
 
-                        // print
-                        print_one_json_element(&info);
+                if current_queue.as_slice() != new_queue {
+                    current_queue = new_queue.to_vec();
+                    it_should_print = true;
+                }
 
-                        if config.from_output_file {
-                            let output_file = get_output_file_path();
-                            if !output_file.is_empty() {
-                                // write name of player into the file
-                                if let Err(err) = write_to_file(&output_file, &current_player) {
-                                    eprintln!("write_to_file error: {} => {}", output_file, err);
-                                }
-                            }
+                if it_should_print {
+                    print_one_json_element(&info);
+                }
+
+                if it_should_update_output_file && config.from_output_file {
+                    let output_file = get_output_file_path();
+                    if !output_file.is_empty() {
+                        if let Err(err) = write_to_file(&output_file, &current_player) {
+                            eprintln!("write_to_file error: {} => {}", output_file, err);
                         }
                     }
                 }
-                recv(refresh_ticks) -> _ => {
-                    let mut it_should_print = false;
-                    let mut it_should_update_output_file = false;
 
-                    let info = fetch_info(&connection, &current_instance, &mut no_tracklist_players).await?;
+                needs_refresh = false;
+                initialized = true;
+            }
 
-                    if info.code != 0 {
-                        break;
-                    }
+            // 4. Sleep at 0% CPU until a D-Bus signal, socket command, or Ctrl+C arrives
+            tokio::select! {
+                Some(message) = rx.recv() => {
+                    if message.action.eq("select") {
+                        current_player = String::from(&message.player);
+                        current_instance = message.player;
+                        needs_refresh = true;
+                    } else {
+                        let target = if !message.player.is_empty() {
+                            &message.player
+                        } else {
+                            &current_instance
+                        };
+                        let result = exec_action(
+                            &connection,
+                            &message.action,
+                            message.action_arg.as_deref(),
+                            target,
+                            false,
+                        )
+                        .await;
 
-                    // text to display
-                    if !current_display.eq(&info.display) {
-                        current_display = info.display.clone();
-                        it_should_print = true;
-                    }
-
-                    if !current_player.eq(&info.player) {
-                        current_player = info.player.clone();
-                        it_should_print = true;
-                        it_should_update_output_file = true;
-                    }
-
-                    if !current_instance.eq(&info.instance) {
-                        current_instance = info.instance.clone();
-                        it_should_print = true;
-                        it_should_update_output_file = true;
-                    }
-
-                    // queue
-                    let new_queue = info
-                        .metadata
-                        .as_ref()
-                        .map(|m| m.queue.as_slice())
-                        .unwrap_or(&[]);
-
-                    if current_queue.as_slice() != new_queue {
-                        current_queue = new_queue.to_vec();
-                        it_should_print = true;
-                    }
-
-                    // print
-                    if it_should_print {
-                        print_one_json_element(&info);
-                    }
-
-                    if it_should_update_output_file && config.from_output_file {
-                        let output_file = get_output_file_path();
-                        if !output_file.is_empty() {
-                            // write name of player into the file
-                            if let Err(err) = write_to_file(&output_file, &current_player) {
-                                eprintln!("write_to_file error: {} => {}", output_file, err);
-                            }
+                        if let Err(err) = result {
+                            eprintln!("Error (exec_action): {err:?}");
+                        } else {
+                            needs_refresh = true;
                         }
                     }
                 }
-                recv(ctrl_c_events) -> _ => {
-                    // quit
 
-                    // cleanup default output
+                Some(Ok(_)) = next_signal(&mut props_stream) => {
+                    needs_refresh = true;
+                }
+
+                Some(Ok(_)) = next_signal(&mut tracklist_stream) => {
+                    needs_refresh = true;
+                }
+
+                Some(Ok(msg)) = next_signal(&mut name_owner_stream) => {
+                    let is_mpris = msg.body()
+                        .deserialize::<(String, String, String)>()
+                        .map(|(name, _, _)| name.starts_with("org.mpris.MediaPlayer2."))
+                        .unwrap_or(false);
+                    if is_mpris {
+                        needs_refresh = true;
+                    }
+                }
+
+                _ = fallback_interval.tick() => {
+                    needs_refresh = true;
+                }
+
+                _ = tokio::signal::ctrl_c() => {
                     println!();
-                    
-                    // clean up output file
                     let output_file = get_output_file_path();
                     if !output_file.is_empty() && config.from_output_file {
                         if let Err(err) = write_to_file(&output_file, &String::new()) {
                             eprintln!("write_to_file error: {} => {}", output_file, err);
                         }
                     }
-
                     break;
                 }
             }
