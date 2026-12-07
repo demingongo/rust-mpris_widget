@@ -1051,6 +1051,11 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                         current_player = String::from(&message.player);
                         current_instance = message.player;
                         needs_refresh = true;
+                    } else if message.action.eq("refresh") {
+                        // Force a fresh D-Bus read and print current
+                        // (useful to get position/metadata without disturbing playback)
+                        force_seek_print = true;
+                        needs_refresh = true;
                     } else {
                         let target = if !message.player.is_empty() {
                             &message.player
