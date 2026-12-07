@@ -918,6 +918,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         let mut current_display = String::new();
         let mut current_player: String = String::new();
         let mut current_instance: String = String::new();
+        let mut current_art_url = String::new();
+        let mut current_length: u64 = 0;
         let mut current_queue: Vec<QueueItem> = Vec::new();
 
         // Use tokio::sync::mpsc so `rx.recv().await` wakes immediately on sock
@@ -956,6 +958,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         let mut needs_refresh = true;
         // In case no player is running at startup
         let mut initialized = false;
+        let mut force_seek_print = false;
 
         // Optional slow fallback timer (3s) for players like VLC that mutate Tracks without signals
         let mut fallback_interval = tokio::time::interval(Duration::from_secs(3));
@@ -970,7 +973,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                     break;
                 }
 
-                let mut it_should_print = !initialized;
+                let mut it_should_print = !initialized || force_seek_print;
                 let mut it_should_update_output_file = !initialized;
 
                 if !current_display.eq(&info.display) {
@@ -988,6 +991,28 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                     current_instance = info.instance.clone();
                     it_should_print = true;
                     it_should_update_output_file = true;
+                }
+
+                let new_art_url = info
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.art_url.as_str())
+                    .unwrap_or("");
+                
+                if current_art_url != new_art_url {
+                    current_art_url = new_art_url.to_string();
+                    it_should_print = true;
+                }
+
+                let new_length = info
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.length)
+                    .unwrap_or(0);
+
+                if current_length != new_length {
+                    current_length = new_length;
+                    it_should_print = true;
                 }
 
                 let new_queue = info
@@ -1014,8 +1039,9 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                     }
                 }
 
-                needs_refresh = false;
                 initialized = true;
+                needs_refresh = false;
+                force_seek_print = false;
             }
 
             // Sleep at 0% CPU until a D-Bus signal, socket command, or Ctrl+C arrives
@@ -1031,6 +1057,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                         } else {
                             &current_instance
                         };
+
+                        let is_current_player = message.player.is_empty()
+                            || message.player == current_player
+                            || message.player == current_instance;
+
+                        let is_seek_action = matches!(message.action.as_str(), "seek" | "position");
+
                         let result = exec_action(
                             &connection,
                             &message.action,
@@ -1043,6 +1076,11 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                         if let Err(err) = result {
                             eprintln!("Error (exec_action): {err:?}");
                         } else {
+                            if is_current_player && is_seek_action {
+                                // Brief pause so the player updates D-Bus Position before we read it
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                force_seek_print = true;
+                            }
                             needs_refresh = true;
                         }
                     }
