@@ -920,7 +920,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         let mut current_instance: String = String::new();
         let mut current_queue: Vec<QueueItem> = Vec::new();
 
-        // 1. Use tokio::sync::mpsc so `rx.recv().await` wakes immediately on sock
+        // Use tokio::sync::mpsc so `rx.recv().await` wakes immediately on sock
         let (tx, mut rx) = mpsc::unbounded_channel::<StreamMessage>();
         let handle = start_server(tx, config.no_server, config.force_clean_start);
 
@@ -952,13 +952,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
             MessageStream::for_match_rule(tracklist_rule, &connection, None).await?;
         let mut name_owner_stream =
             MessageStream::for_match_rule(name_owner_rule, &connection, None).await?;
-        // 3. Initial fetch on startup so the widget displays immediately
+        // Initial fetch on startup so the widget displays immediately
         let mut needs_refresh = true;
-        // in case no player is running at startup
+        // In case no player is running at startup
         let mut initialized = false;
 
-        // Optional slow fallback timer (15s) only for players like VLC that mutate Tracks without signals
-        let mut fallback_interval = tokio::time::interval(Duration::from_secs(15));
+        // Optional slow fallback timer (3s) for players like VLC that mutate Tracks without signals
+        let mut fallback_interval = tokio::time::interval(Duration::from_secs(3));
         fallback_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
@@ -1018,7 +1018,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                 initialized = true;
             }
 
-            // 4. Sleep at 0% CPU until a D-Bus signal, socket command, or Ctrl+C arrives
+            // Sleep at 0% CPU until a D-Bus signal, socket command, or Ctrl+C arrives
             tokio::select! {
                 Some(message) = rx.recv() => {
                     if message.action.eq("select") {
