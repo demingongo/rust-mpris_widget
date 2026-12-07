@@ -1,12 +1,10 @@
-# rust-mpris_widget
-
-# mpris-widget
+# mpris_widget
 
 A lightweight MPRIS D-Bus controller and JSON metadata streamer for status bars and desktop widgets (such as Waybar or Eww).
 
 ## Features
 - Native D-Bus communication via `zbus` (no external `playerctl` dependency required)
-- Background daemon mode that streams live JSON updates when playback state, track metadata, or the active player changes
+- Event-driven background daemon (`~6 MB` RAM, `0%` idle CPU) that streams live JSON updates when playback state, track metadata, active player, or queue changes
 - Playback controls (`play`, `pause`, `play-pause`, `stop`, `next`, `previous`)
 - Relative seeking (`seek`), absolute timestamp jumping (`position`), and playlist/queue track selection (`goto`)
 
@@ -16,7 +14,7 @@ A lightweight MPRIS D-Bus controller and JSON metadata streamer for status bars 
 Run without an action to start listening and printing JSON objects to `stdout`:
 
 ```bash
-mpris-widget
+mpris_widget
 ```
 
 Optional flags:
@@ -28,39 +26,39 @@ Send commands to the running daemon (automatically falls back to direct D-Bus ca
 
 ```bash
 # Basic playback controls (targets the active player, or specify one)
-mpris-widget play-pause
-mpris-widget play-pause vlc
-mpris-widget next
-mpris-widget previous
-mpris-widget stop
+mpris_widget play-pause
+mpris_widget play-pause vlc
+mpris_widget next
+mpris_widget previous
+mpris_widget stop
 
 # Switch the active player tracked by the daemon
-mpris-widget select firefox
+mpris_widget select firefox
 
 # Seek forward or backward (in seconds)
-mpris-widget seek 10
-mpris-widget seek -5
-mpris-widget seek vlc 15
+mpris_widget seek 10
+mpris_widget seek -5
+mpris_widget seek vlc 15
 
 # Jump to an exact timestamp (in seconds)
-mpris-widget position 45
+mpris_widget position 45
 
 # Jump to a specific track ID from the player's queue (for players supporting MPRIS TrackList, e.g., VLC, Strawberry)
-mpris-widget goto /org/mpris/MediaPlayer2/Track/2
-mpris-widget goto vlc /org/mpris/MediaPlayer2/Track/2
+mpris_widget goto /org/mpris/MediaPlayer2/Track/2
+mpris_widget goto vlc /org/mpris/MediaPlayer2/Track/2
 ```
 
 Add `--no-server` to bypass the background daemon and send the D-Bus command directly:
 
 ```bash
-mpris-widget play-pause vlc --no-server
+mpris_widget play-pause vlc --no-server
 ```
 
 ### 3. List All Active Players
 Output a JSON array containing metadata, playback position, length, and queue items for all active MPRIS players:
 
 ```bash
-mpris-widget list
+mpris_widget list
 ```
 
 #### Example Output
@@ -105,24 +103,24 @@ mpris-widget list
 
 | Variable / Path | Description | Default |
 | :--- | :--- | :--- |
-| `MPRIS_WIDGET_OUTPUT_FILE` | File path used to save and restore the active player when `--from-output-file` is passed. | `$HOME/.local/share/mpris-widget/output.txt` |
+| `MPRIS_WIDGET_OUTPUT_FILE` | File path used to save and restore the active player when `--from-output-file` is passed. | `$HOME/.local/share/mpris_widget/output.txt` |
 | Socket Path *(fixed)* | Unix domain socket used by CLI commands to communicate with the background daemon. | `/tmp/mpris_widget.sock` |
 
 ### Example
 ```bash
 export MPRIS_WIDGET_OUTPUT_FILE="/tmp/my-custom-player.txt"
-mpris-widget --from-output-file
+mpris_widget --from-output-file
 ```
 
 ## Waybar Example
 
 ```json
 "custom/media": {
-    "exec": "mpris-widget --from-output-file",
+    "exec": "mpris_widget --from-output-file",
     "return-type": "json",
-    "on-click": "mpris-widget play-pause",
-    "on-scroll-up": "mpris-widget seek 5",
-    "on-scroll-down": "mpris-widget seek -5"
+    "on-click": "mpris_widget play-pause",
+    "on-scroll-up": "mpris_widget seek 5",
+    "on-scroll-down": "mpris_widget seek -5"
 }
 ```
 
