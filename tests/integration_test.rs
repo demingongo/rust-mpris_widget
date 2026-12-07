@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod tests {
     use mpris_widget::{Config, exec_action, read_first_line, send_action};
+use zbus::Connection;
 
 
     #[test]
@@ -21,7 +22,10 @@ mod tests {
         let action = String::from("unknown_command");
         let player = String::new();
 
-        let result = tokio_test::block_on(exec_action(&action, None, &player, false));
+        let result = tokio_test::block_on(async {
+            let connection = Connection::session().await?;
+            exec_action(&connection, &action, None, &player, false).await
+        });
 
         assert!(
             result.is_err(),

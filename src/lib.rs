@@ -1,6 +1,6 @@
 use crossbeam_channel::{bounded, select, tick, Receiver};
 use std::{env, error::Error, os::unix::net::{UnixStream, UnixListener}, thread::{self, JoinHandle}, io::{Write, Read}, fs};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::time::Duration;
 use zbus::names::BusName;
 use zbus::{Connection, OwnedObjectPath, ObjectPath, Proxy};
@@ -307,29 +307,32 @@ fn ctrl_channel() -> Result<Receiver<()>, ctrlc::Error> {
     Ok(receiver)
 }
 
-async fn fetch_list() -> Result<Vec<PlayerMetadata>, Box<dyn Error>> {
-    let connection = Connection::session().await?;
+async fn fetch_list(
+    connection: &Connection,
+    no_tracklist_players: &mut HashSet<String>,
+) -> Result<Vec<PlayerMetadata>, Box<dyn Error>> {
     let dbus_proxy = zbus::fdo::DBusProxy::new(&connection).await?;
     let names = dbus_proxy.list_names().await?;
 
     let prefix = "org.mpris.MediaPlayer2.";
+    let active_mpris_names: Vec<String> = names
+        .into_iter()
+        .map(|n| n.to_string())
+        .filter(|n| n.starts_with(prefix))
+        .collect();
+
+    // Evict closed players so the cache doesn't grow indefinitely
+    no_tracklist_players.retain(|cached| active_mpris_names.contains(cached));
+
     let mut players = Vec::new();
 
-    for name in names {
-        let full_name = name.as_str();
-        if !full_name.starts_with(prefix) {
-            continue;
-        }
-
-        // "org.mpris.MediaPlayer2.firefox.instance3303" -> "firefox.instance3303"
+    for full_name in &active_mpris_names {
         let instance = full_name.trim_start_matches(prefix);
-
-        // "firefox.instance3303" -> "firefox"
         let player = instance.split('.').next().unwrap_or(instance);
 
         let proxy = match Proxy::new(
-            &connection,
-            name.clone(),
+            connection,
+            full_name.as_str(),
             "/org/mpris/MediaPlayer2",
             "org.mpris.MediaPlayer2.Player",
         )
@@ -353,16 +356,20 @@ async fn fetch_list() -> Result<Vec<PlayerMetadata>, Box<dyn Error>> {
         let album = extract_string(&metadata, "xesam:album");
         let art_url = extract_string(&metadata, "mpris:artUrl");
         let artist = extract_artist(&metadata);
-        let length = extract_length(&metadata);
 
-        // Position is a property on org.mpris.MediaPlayer2.Player (in microseconds)
         let position_us: i64 = proxy.get_property("Position").await.unwrap_or(0);
         let position = (position_us.max(0) as u64) / 1_000_000;
+        let length = extract_length(&metadata);
 
         let current_track_id = extract_track_id(&metadata);
-        let queue = fetch_queue(&connection, full_name, &current_track_id).await;
+        let queue = fetch_queue(
+            connection,
+            full_name,
+            &current_track_id,
+            no_tracklist_players,
+        )
+        .await;
 
-        // Uses your exact existing constructor
         players.push(PlayerMetadata::create(
             player,
             instance,
@@ -384,7 +391,13 @@ async fn fetch_queue(
     connection: &Connection,
     bus_name: &str,
     current_track_id: &str,
+    no_tracklist_players: &mut HashSet<String>,
 ) -> Vec<QueueItem> {
+    // Skip players known not to implement TrackList
+    if no_tracklist_players.contains(bus_name) {
+        return Vec::new();
+    }
+
     let Ok(tracklist_proxy) = Proxy::new(
         connection,
         bus_name,
@@ -393,6 +406,7 @@ async fn fetch_queue(
     )
     .await
     else {
+        no_tracklist_players.insert(bus_name.to_string());
         return Vec::new();
     };
 
@@ -400,6 +414,7 @@ async fn fetch_queue(
         .get_property::<Vec<OwnedObjectPath>>("Tracks")
         .await
     else {
+        no_tracklist_players.insert(bus_name.to_string());
         return Vec::new();
     };
 
@@ -500,6 +515,7 @@ fn send_message_to_server(message: &[u8]) -> Result<(), Box<dyn Error>> {
 /// * `player` - Name of the player (e.g.: firefox) or instance (e.g.: firefox.instance3303).
 /// * `from_output_file` - If true and 'player' argument is empty, look for the player in a file.
 pub async fn exec_action(
+    connection: &Connection,
     action_name: &str,
     action_arg: Option<&str>,
     player: &str,
@@ -515,7 +531,6 @@ pub async fn exec_action(
         }
     }
 
-    let connection = Connection::session().await?;
     let bus_name = resolve_mpris_bus_name(&connection, &target_player).await?;
 
     match action_name {
@@ -659,8 +674,8 @@ async fn resolve_mpris_bus_name(
     Err(format!("Player '{}' not found on D-Bus", target).into())
 }
 
-async fn exec_list_action() -> Result<(), Box<dyn Error>> {
-    let data_list = fetch_list().await?;
+async fn exec_list_action(connection: &Connection) -> Result<(), Box<dyn Error>> {
+    let data_list = fetch_list(connection, &mut HashSet::new()).await?;
     let items: Vec<String> = data_list.iter().map(|d| d.to_json_string()).collect();
     println!("[{}]", items.join(","));
     Ok(())
@@ -683,11 +698,13 @@ pub async fn send_action(
         let message: Vec<u8> = [action_name.as_bytes(), b" ", player.as_bytes()].concat();
         send_message_to_server(message.as_slice())?;
     } else if action_name.eq("list") {
-        exec_list_action().await?;
+        let connection = Connection::session().await?;
+        exec_list_action(&connection).await?;
     } else {
+        let connection = Connection::session().await?;
         // try to send message to server
         if no_server {
-            exec_action(action_name, action_arg, player, from_output_file).await?;
+            exec_action(&connection, action_name, action_arg, player, from_output_file).await?;
         } else {
             // Format message for your server: "<action> <player>" or "<action> <player> <arg>"
             let message = match action_arg {
@@ -698,7 +715,7 @@ pub async fn send_action(
 
             // fallback, execute directly the action
             if let Err(_) = result {
-                exec_action(action_name, action_arg, player, from_output_file).await?;
+                exec_action(&connection, action_name, action_arg, player, from_output_file).await?;
             }
         }
     }
@@ -807,15 +824,20 @@ fn start_server(tx: std::sync::mpsc::Sender<StreamMessage>, no_server: bool, for
     })
 }
 
-pub async fn fetch_info(selected_player: &str) -> Result<InfoResponse, Box<dyn Error>> {
-    let players = fetch_list().await?;
+pub async fn fetch_info(
+    connection: &Connection,
+    selected_player: &str,
+    no_tracklist_players: &mut HashSet<String>,
+) -> Result<InfoResponse, Box<dyn Error>> {
+    let mut players = fetch_list(connection, no_tracklist_players).await?;
 
     // Find the player matching `selected_player` (by instance or player name),
     // or fall back to the first available player.
     let chosen = players
         .iter()
-        .find(|p| p.instance == selected_player || p.player == selected_player)
-        .or_else(|| players.first());
+        .position(|p| p.instance == selected_player || p.player == selected_player)
+        .map(|idx| players.swap_remove(idx))
+        .or_else(|| players.into_iter().next());
 
     match chosen {
         Some(value) => Ok(InfoResponse {
@@ -823,7 +845,7 @@ pub async fn fetch_info(selected_player: &str) -> Result<InfoResponse, Box<dyn E
             display: value.get_display(),
             player: value.player.clone(),
             instance: value.instance.clone(),
-            metadata: Some(value.clone()),
+            metadata: Some(value),
         }),
         None => Ok(InfoResponse {
             code: 0,
@@ -873,6 +895,9 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
         let handle = start_server(tx, config.no_server, config.force_clean_start);
 
+        let connection = Connection::session().await?;
+        let mut no_tracklist_players: HashSet<String> = HashSet::new();
+
         loop {
             select! {
                 recv(stream_listener_ticks) -> _ => {
@@ -893,6 +918,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                                     &current_instance
                                 };
                                 let result = exec_action(
+                                    &connection,
                                     &message.action,
                                     message.action_arg.as_deref(),
                                     target,
@@ -911,7 +937,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
                     if received_message {
 
-                        let info = fetch_info(&current_instance).await?;
+                        let info = fetch_info(&connection, &current_instance, &mut no_tracklist_players).await?;
 
                         if info.code != 0 {
                             break;
@@ -948,7 +974,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                     let mut it_should_print = false;
                     let mut it_should_update_output_file = false;
 
-                    let info = fetch_info(&current_instance).await?;
+                    let info = fetch_info(&connection, &current_instance, &mut no_tracklist_players).await?;
 
                     if info.code != 0 {
                         break;
