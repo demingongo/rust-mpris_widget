@@ -300,7 +300,7 @@ pub fn get_output_file_path() -> String {
     let mut options = envmnt::ExpandOptions::new();
     options.expansion_type = Some(envmnt::ExpansionType::Unix);
     let parsed_default = envmnt::expand(DEFAULT_OUTPUT_FILE, Some(options));
-    env::var("MPRIS_OUTPUT_FILE").unwrap_or_else(|_| String::from(parsed_default))
+    env::var("MPRIS_WIDGET_OUTPUT_FILE").unwrap_or_else(|_| String::from(parsed_default))
 }
 
 fn ctrl_channel() -> Result<Receiver<()>, ctrlc::Error> {

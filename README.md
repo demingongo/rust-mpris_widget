@@ -101,6 +101,19 @@ mpris-widget list
 ]
 ```
 
+## Environment Variables & Paths
+
+| Variable / Path | Description | Default |
+| :--- | :--- | :--- |
+| `MPRIS_WIDGET_OUTPUT_FILE` | File path used to save and restore the active player when `--from-output-file` is passed. | `$HOME/.local/share/mpris-widget/output.txt` |
+| Socket Path *(fixed)* | Unix domain socket used by CLI commands to communicate with the background daemon. | `/tmp/mpris_widget.sock` |
+
+### Example
+```bash
+export MPRIS_WIDGET_OUTPUT_FILE="/tmp/my-custom-player.txt"
+mpris-widget --from-output-file
+```
+
 ## Waybar Example
 
 ```json
