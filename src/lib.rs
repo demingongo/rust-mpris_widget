@@ -16,7 +16,7 @@ use zbus::names::BusName;
 use zbus::zvariant::{OwnedVariant, Variant};
 use zbus::{Connection, MatchRule, MessageStream, ObjectPath, OwnedObjectPath, Proxy};
 
-const DEFAULT_OUTPUT_FILE: &str = "$HOME/.local/share/mpris-widget/output.txt";
+const DEFAULT_OUTPUT_FILE: &str = "$HOME/.local/share/mpris_widget/output.txt";
 
 const SOCK_PATH: &str = "/tmp/mpris_widget.sock";
 

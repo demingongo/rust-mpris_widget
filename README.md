@@ -123,4 +123,3 @@ mpris_widget --from-output-file
     "on-scroll-down": "mpris_widget seek -5"
 }
 ```
-
