@@ -15,13 +15,8 @@ pub struct InfoResponse {
     code: i32,
     display: String,
     player: String,
-    state: String,
     instance: String,
-    pub metadata: Option<PlayerMetadata>,
-    //artist: String,
-    //title: String,
-    //art_url: String,
-    //album: String
+    pub metadata: Option<PlayerMetadata>
 }
 
 pub struct StreamMessage {
@@ -136,7 +131,7 @@ enum State {
     Stopped,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QueueItem {
     pub id: String,
     pub artist: String,
@@ -827,7 +822,6 @@ pub async fn fetch_info(selected_player: &str) -> Result<InfoResponse, Box<dyn E
             code: 0,
             display: value.get_display(),
             player: value.player.clone(),
-            state: value.get_state_str().to_string(),
             instance: value.instance.clone(),
             metadata: Some(value.clone()),
         }),
@@ -835,7 +829,6 @@ pub async fn fetch_info(selected_player: &str) -> Result<InfoResponse, Box<dyn E
             code: 0,
             display: String::new(),
             player: String::new(),
-            state: String::new(),
             instance: String::new(),
             metadata: None,
         }),
@@ -874,6 +867,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         let mut current_display = String::new();
         let mut current_player: String = String::new();
         let mut current_instance: String = String::new();
+        let mut current_queue: Vec<QueueItem> = Vec::new();
 
         let (tx, rx): (std::sync::mpsc::Sender<StreamMessage>, std::sync::mpsc::Receiver<StreamMessage>) = std::sync::mpsc::channel();
 
@@ -976,6 +970,18 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                         current_instance = info.instance.clone();
                         it_should_print = true;
                         it_should_update_output_file = true;
+                    }
+
+                    // queue
+                    let new_queue = info
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.queue.as_slice())
+                        .unwrap_or(&[]);
+
+                    if current_queue.as_slice() != new_queue {
+                        current_queue = new_queue.to_vec();
+                        it_should_print = true;
                     }
 
                     // print
