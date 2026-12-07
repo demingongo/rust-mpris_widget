@@ -1052,7 +1052,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                         current_instance = message.player;
                         needs_refresh = true;
                     } else if message.action.eq("refresh") {
-                        // Force a fresh D-Bus read and print current
+                        // Force a fresh D-Bus read and print current metadata
                         // (useful to get position/metadata without disturbing playback)
                         force_seek_print = true;
                         needs_refresh = true;

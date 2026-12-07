@@ -35,6 +35,9 @@ mpris_widget stop
 # Switch the active player tracked by the daemon
 mpris_widget select firefox
 
+# Force a fresh D-Bus read and print of current metadata
+mpris_widget refresh
+
 # Seek forward or backward (in seconds)
 mpris_widget seek 10
 mpris_widget seek -5
