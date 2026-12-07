@@ -920,6 +920,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         let mut current_instance: String = String::new();
         let mut current_art_url = String::new();
         let mut current_length: u64 = 0;
+        let mut current_position: u64 = 0;
         let mut current_queue: Vec<QueueItem> = Vec::new();
 
         // Use tokio::sync::mpsc so `rx.recv().await` wakes immediately on sock
@@ -966,7 +967,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
 
         loop {
             if needs_refresh {
-                let info =
+                let mut info =
                     fetch_info(&connection, &current_instance, &mut no_tracklist_players).await?;
 
                 if info.code != 0 {
@@ -976,18 +977,23 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                 let mut it_should_print = !initialized || force_seek_print;
                 let mut it_should_update_output_file = !initialized;
 
+                let mut track_or_player_changed = false;
+
                 if !current_display.eq(&info.display) {
+                    track_or_player_changed = true;
                     current_display = info.display.clone();
                     it_should_print = true;
                 }
 
                 if !current_player.eq(&info.player) {
+                    track_or_player_changed = true;
                     current_player = info.player.clone();
                     it_should_print = true;
                     it_should_update_output_file = true;
                 }
 
                 if !current_instance.eq(&info.instance) {
+                    track_or_player_changed = true;
                     current_instance = info.instance.clone();
                     it_should_print = true;
                     it_should_update_output_file = true;
@@ -1009,10 +1015,32 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                     .as_ref()
                     .map(|m| m.length)
                     .unwrap_or(0);
+                let new_position = info
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.position)
+                    .unwrap_or(0);
 
-                if current_length != new_length {
-                    current_length = new_length;
-                    it_should_print = true;
+                // Detect transient MediaSession reset during buffering (length & position both drop to 0 on the same track)
+                // (e.g.; on Firefox/YouTube when seeking position)
+                let is_transient_reset = !track_or_player_changed
+                    && new_length == 0
+                    && new_position == 0
+                    && current_length > 0;
+
+                if is_transient_reset {
+                    if let Some(ref mut meta) = info.metadata {
+                        meta.length = current_length;
+                        meta.position = current_position;
+                    }
+                } else {
+                    // Save latest valid position silently (does NOT trigger `it_should_print`)
+                    current_position = new_position;
+                
+                    if current_length != new_length {
+                        current_length = new_length;
+                        it_should_print = true;
+                    }
                 }
 
                 let new_queue = info
@@ -1024,7 +1052,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
                 if current_queue.as_slice() != new_queue {
                     current_queue = new_queue.to_vec();
                     it_should_print = true;
-                }
+                }              
 
                 if it_should_print {
                     print_one_json_element(&info);
